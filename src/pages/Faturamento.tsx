@@ -8,7 +8,7 @@ import { simulateEmailSend, simulateWhatsappSend } from '@/lib/simulation'
 import { useSettings, type EligibleServiceType, type EmitterMappingEntry } from '@/context/SettingsContext'
 import { emitterKey } from '@/lib/liveEmitters'
 import { cancelarNfseReal,
-  baixarPdfNfse, consultarNfseReal, emitirNfseReal } from '@/lib/emitNfse'
+  baixarPdfNfse, consultarNfseReal, consultarValorNfse, emitirNfseReal } from '@/lib/emitNfse'
 import { fetchUnits } from '@/lib/liveUnits'
 import {
   deleteInvoices,
@@ -23,6 +23,7 @@ import {
   updateInvoiceStatus,
   updateItemObservacao,
   fetchItemForEmission,
+  setEmittedValue,
   type LiveInvoiceRow,
 } from '@/lib/liveInvoices'
 import { parseSpreadsheet, type ParsedSheet } from '@/lib/spreadsheetParser'
@@ -90,6 +91,15 @@ export function Faturamento() {
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(null)
   const batchStopRef = useRef(false)
   const [pdfProgress, setPdfProgress] = useState<{ done: number; total: number } | null>(null)
+  const [checkProgress, setCheckProgress] = useState<{ done: number; total: number } | null>(null)
+  const [checkReport, setCheckReport] = useState<{
+    total: number
+    ok: number
+    divergentes: Array<{ label: string; emitido: number; atual: number }>
+    semValor: string[]
+    falhas: string[]
+    campos?: string[]
+  } | null>(null)
   const [importNotice, setImportNotice] = useState<string | null>(null)
   const [competencia, setCompetencia] = useState(currentMonthValue())
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -349,6 +359,47 @@ export function Faturamento() {
       await emitRow(row, BATCH_GAP_MS)
     }
     setBatch(null)
+  }
+
+  // Confere, na Focus, o valor com que cada nota autorizada foi realmente
+  // emitida contra o valor atual do faturamento. Só lê (nada é alterado na
+  // nota); grava o valor emitido pra o alerta "⚠ nota ≠ atual" aparecer.
+  async function conferirNotas() {
+    if (checkProgress) return
+    const scope = selectedIds.size > 0 ? invoiceRows.filter((r) => selectedIds.has(r.id)) : invoiceRows
+    const jobs = scope.flatMap((row) => row.items.filter((i) => i.nfseStatus === 'autorizada').map((item) => ({ row, item })))
+    if (jobs.length === 0) {
+      setImportError('Nenhuma nota autorizada para conferir.')
+      return
+    }
+    setImportError(null)
+    setCheckReport(null)
+    const report: NonNullable<typeof checkReport> = { total: jobs.length, ok: 0, divergentes: [], semValor: [], falhas: [], campos: undefined }
+    for (const [index, { row, item }] of jobs.entries()) {
+      setCheckProgress({ done: index, total: jobs.length })
+      if (index > 0) await sleep(1000)
+      const label = `${row.unitName} — ${SERVICE_LABEL[item.serviceType as EligibleServiceType]}${item.nfseNumber ? ` (nota ${item.nfseNumber})` : ''}`
+      try {
+        const r = await consultarValorNfse({
+          ambiente: 'producao',
+          ref: itemRef(row, item.serviceType as EligibleServiceType),
+          mapping: emitterMapping[emitterKey(row.marca, item.serviceType as EligibleServiceType)] ?? EMPTY_MAPPING,
+        })
+        if (r.valor === null) {
+          report.semValor.push(label)
+          if (r.campos && !report.campos) report.campos = r.campos
+          continue
+        }
+        await setEmittedValue(item.id, r.valor)
+        if (Math.abs(r.valor - item.value) > 0.004) report.divergentes.push({ label, emitido: r.valor, atual: item.value })
+        else report.ok += 1
+      } catch (e) {
+        report.falhas.push(`${label}: ${e instanceof Error ? e.message : 'falha'}`)
+      }
+    }
+    setCheckProgress(null)
+    setCheckReport(report)
+    await reloadRows()
   }
 
   // Baixa os PDFs (DANFSe) das notas autorizadas num único .zip — das
@@ -619,6 +670,41 @@ export function Faturamento() {
         <div className="mb-[18px] rounded-[11px] bg-amber-soft p-3 text-[12.5px] font-semibold text-amber">⚠ {importNotice}</div>
       )}
 
+      {checkReport && (
+        <div className="mb-[18px] rounded-[11px] border border-line bg-card p-4 text-[12px] text-navy">
+          <div className="mb-2 flex items-center justify-between">
+            <strong className="text-[13px]">
+              Conferência de notas: {checkReport.ok} de {checkReport.total} batem com o valor atual
+              {checkReport.divergentes.length > 0 ? ` · ${checkReport.divergentes.length} divergente(s)` : ''}
+            </strong>
+            <button onClick={() => setCheckReport(null)} className="text-[11px] font-bold text-faint underline">
+              Fechar
+            </button>
+          </div>
+          {checkReport.divergentes.length > 0 && (
+            <ul className="mb-2 list-disc pl-5 text-red">
+              {checkReport.divergentes.map((d) => (
+                <li key={d.label}>
+                  {d.label}: nota emitida com {formatBRL(d.emitido)}, valor atual {formatBRL(d.atual)}
+                </li>
+              ))}
+            </ul>
+          )}
+          {checkReport.semValor.length > 0 && (
+            <p className="mb-1 text-amber">
+              {checkReport.semValor.length} nota(s) sem valor na resposta da Focus (não deu pra conferir)
+              {checkReport.campos ? ` — campos recebidos: ${checkReport.campos.join(', ')}` : ''}.
+            </p>
+          )}
+          {checkReport.falhas.length > 0 && (
+            <p className="text-red">
+              {checkReport.falhas.length} falha(s): {checkReport.falhas.slice(0, 3).join(' · ')}
+              {checkReport.falhas.length > 3 ? '…' : ''}
+            </p>
+          )}
+        </div>
+      )}
+
       {importFlow && !importFlow.matches && (
         <UnitMatchModal
           fileName={importFlow.fileName}
@@ -654,6 +740,18 @@ export function Faturamento() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              onClick={conferirNotas}
+              disabled={!!checkProgress}
+              title="Consulta a Focus e compara o valor de cada nota emitida com o valor atual do faturamento (só leitura)"
+              className="whitespace-nowrap rounded-[9px] border border-line bg-white px-[12px] py-[7px] text-[11.5px] font-bold text-navy disabled:opacity-60"
+            >
+              {checkProgress
+                ? `Conferindo ${Math.min(checkProgress.done + 1, checkProgress.total)}/${checkProgress.total}…`
+                : selectedIds.size > 0
+                  ? `Conferir notas (${selectedIds.size})`
+                  : 'Conferir notas'}
+            </button>
             <button
               onClick={downloadPdfs}
               disabled={!!pdfProgress}

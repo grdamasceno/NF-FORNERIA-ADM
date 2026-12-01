@@ -36,7 +36,7 @@ import { createClient } from 'jsr:@supabase/supabase-js@2'
 type Ambiente = 'homologacao' | 'producao'
 
 interface EmitirBody {
-  action?: 'emitir' | 'consultar' | 'cancelar' | 'baixar_pdf'
+  action?: 'emitir' | 'consultar' | 'cancelar' | 'baixar_pdf' | 'valor'
   fallbackUrl?: string // só em 'baixar_pdf': URL do DANFSe já guardada (validada contra domínios da Focus)
   justificativa?: string // obrigatória em 'cancelar' (Focus exige 15+ caracteres)
   emitterId: string
@@ -176,6 +176,54 @@ Deno.serve(async (req: Request) => {
   if (body.action === 'consultar') {
     const result = await consultarNfse(baseUrl, authHeader, ref)
     return jsonResponse(result)
+  }
+
+  // ---- modo "valor": descobre o valor com que a nota foi REALMENTE emitida ----
+  // Lê da consulta (se a Focus trouxer) ou do XML da nota (<vServ>/<vLiq>).
+  // Serve pra conferir notas antigas contra o valor atual do faturamento.
+  if (body.action === 'valor') {
+    const nota = await consultarNfse(baseUrl, authHeader, ref)
+    if (nota?.status !== 'autorizado') {
+      return jsonResponse({ status: nota?.status ?? 'desconhecido', valor: null, numero: nota?.numero ?? null })
+    }
+    let valor: number | null = null
+    let fonte = ''
+    for (const k of ['valor_servico', 'valor_servicos', 'valor_total', 'valor_liquido']) {
+      const n = Number(nota?.[k])
+      if (nota?.[k] !== undefined && nota?.[k] !== null && Number.isFinite(n)) {
+        valor = n
+        fonte = `consulta.${k}`
+        break
+      }
+    }
+    if (valor === null) {
+      const rawPath: string | undefined = nota?.caminho_xml_nota_fiscal
+      if (rawPath) {
+        try {
+          const xmlUrl = rawPath.startsWith('http') ? rawPath : `${baseUrl}${rawPath.startsWith('/') ? '' : '/'}${rawPath}`
+          const u = new URL(xmlUrl)
+          if (u.protocol === 'https:' && (u.hostname.endsWith('focusnfe.com.br') || u.hostname.endsWith('amazonaws.com'))) {
+            const xmlResp = await fetch(xmlUrl)
+            if (xmlResp.ok) {
+              const xml = await xmlResp.text()
+              const m = xml.match(/<vServ>([\d.,]+)<\/vServ>/) ?? xml.match(/<vLiq>([\d.,]+)<\/vLiq>/)
+              if (m) {
+                valor = Number(m[1].replace(',', '.'))
+                fonte = 'xml'
+              }
+            }
+          }
+        } catch (_) { /* cai no retorno sem valor abaixo */ }
+      }
+    }
+    return jsonResponse({
+      status: nota.status,
+      numero: nota.numero ?? null,
+      valor: valor !== null && Number.isFinite(valor) ? valor : null,
+      fonte,
+      // pra diagnóstico quando não achou o valor: só os NOMES dos campos
+      campos: valor === null ? Object.keys(nota ?? {}) : undefined,
+    })
   }
 
   // ---- modo "baixar_pdf": busca o DANFSe no servidor e devolve em base64 ----

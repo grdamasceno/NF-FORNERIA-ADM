@@ -266,6 +266,11 @@ export async function updateItemObservacao(itemId: string, observacao: string): 
   if (error) throw error
 }
 
+export async function setEmittedValue(itemId: string, value: number): Promise<void> {
+  const { error } = await supabase.from('invoice_items').update({ emitted_value: value }).eq('id', itemId)
+  if (error) throw error
+}
+
 export async function fetchItemForEmission(
   itemId: string,
 ): Promise<{ value: number; observacao: string | null; nfseStatus: LiveInvoiceItem['nfseStatus'] }> {

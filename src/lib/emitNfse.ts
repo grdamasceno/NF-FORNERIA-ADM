@@ -224,6 +224,21 @@ export async function baixarPdfNfse(params: ConsultarServicoParams & { fallbackU
   return bytes
 }
 
+// Valor com que a nota foi realmente emitida (lido da Focus). `valor` vem
+// nulo se a Focus não trouxe o dado — `campos` lista o que veio, pra diagnóstico.
+export async function consultarValorNfse(
+  params: ConsultarServicoParams,
+): Promise<{ status: string; numero: string | null; valor: number | null; fonte?: string; campos?: string[] }> {
+  const { ambiente, ref, mapping } = params
+  if (!mapping.emitterId) throw new EmitirNfseError('Nenhum CNPJ emissor configurado para essa marca/serviço.')
+  const { data: sessionData } = await supabase.auth.getSession()
+  const accessToken = sessionData.session?.access_token
+  if (!accessToken) throw new EmitirNfseError('Sessão expirada — faça login de novo.')
+  const { resp, body } = await callEmitFunction(accessToken, { action: 'valor', emitterId: mapping.emitterId, ambiente, ref })
+  if (!resp.ok) throw new EmitirNfseError(String(body?.message ?? body?.error ?? `Falha ao conferir NFS-e (HTTP ${resp.status}).`))
+  return body as unknown as { status: string; numero: string | null; valor: number | null; fonte?: string; campos?: string[] }
+}
+
 export interface ConsultarServicoParams {
   ambiente: 'homologacao' | 'producao'
   ref: string
