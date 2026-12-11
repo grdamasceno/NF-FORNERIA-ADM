@@ -102,6 +102,12 @@ export async function emitirNfseReal(params: EmitirServicoParams): Promise<Emiti
   const jaEmitida = await callEmitFunction(accessToken, { action: 'consultar', emitterId: mapping.emitterId, ambiente, ref })
   if (jaEmitida.resp.ok && jaEmitida.body?.status === 'autorizado') return jaEmitida.body
 
+  // Tentativa anterior ainda processando na Focus: reenviar dá erro "Nota
+  // fiscal em processamento" (achado real: Bangu). Só espera a autorização.
+  if (jaEmitida.resp.ok && jaEmitida.body?.status === 'processando_autorizacao') {
+    return aguardarAutorizacao(accessToken, mapping.emitterId, ambiente, ref, jaEmitida.body)
+  }
+
   const { resp, body } = await callEmitFunction(accessToken, {
     action: 'emitir',
     emitterId: mapping.emitterId,
@@ -139,27 +145,43 @@ export async function emitirNfseReal(params: EmitirServicoParams): Promise<Emiti
       const existente = await consultarComRetry(accessToken, mapping.emitterId, ambiente, ref)
       if (existente?.status === 'autorizado') return existente
     }
+    // A Focus recusou porque essa ref já está sendo processada: não é erro,
+    // só espera a autorização da emissão que já está em andamento.
+    if (/em processamento/i.test(msg)) {
+      return aguardarAutorizacao(accessToken, mapping.emitterId, ambiente, ref, { status: 'processando_autorizacao' })
+    }
     throw new EmitirNfseError(msg)
   }
 
-  // A Edge Function já espera ~10s pela autorização antes de devolver. Se
-  // ainda não resolveu (achado real: a Focus às vezes demora mais que isso
-  // em produção), continua consultando aqui em vez de desistir — nunca
-  // marcar como sucesso sem o status literal "autorizado" (ver histórico:
-  // isso já gravou nota como emitida sem ter sido autorizada de verdade).
-  // Consulta que falha (ex: limite de requisições da Focus) não derruba a
-  // emissão: mantém o último status conhecido e tenta de novo.
-  // Achado em produção: ~28s (10s na função + 6×3s aqui) não bastava — a
-  // primeira tentativa quase sempre caía em "não confirmou a tempo". Agora
-  // espera até ~2 min, com intervalos crescentes pra não estourar o limite
-  // de requisições da Focus.
-  const POLL_DELAYS_MS = [3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000, 20000, 20000]
-  let final: FunctionBody | null = body
+  return aguardarAutorizacao(accessToken, mapping.emitterId, ambiente, ref, body)
+}
+
+// A Edge Function já espera ~10s pela autorização antes de devolver. Se
+// ainda não resolveu (achado real: a Focus às vezes demora mais que isso
+// em produção), continua consultando aqui em vez de desistir — nunca
+// marcar como sucesso sem o status literal "autorizado" (ver histórico:
+// isso já gravou nota como emitida sem ter sido autorizada de verdade).
+// Consulta que falha (ex: limite de requisições da Focus) não derruba a
+// emissão: mantém o último status conhecido e tenta de novo.
+// Achado em produção: ~28s (10s na função + 6×3s aqui) não bastava — a
+// primeira tentativa quase sempre caía em "não confirmou a tempo". Agora
+// espera até ~2 min, com intervalos crescentes pra não estourar o limite
+// de requisições da Focus.
+const POLL_DELAYS_MS = [3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000, 20000, 20000]
+
+async function aguardarAutorizacao(
+  accessToken: string,
+  emitterId: string,
+  ambiente: 'homologacao' | 'producao',
+  ref: string,
+  inicial: FunctionBody | null,
+): Promise<EmitirNfseResult> {
+  let final: FunctionBody | null = inicial
   for (let attempt = 0; attempt < POLL_DELAYS_MS.length && final?.status === 'processando_autorizacao'; attempt++) {
     await sleep(POLL_DELAYS_MS[attempt])
     const { resp: consultaResp, body: consultaBody } = await callEmitFunction(accessToken, {
       action: 'consultar',
-      emitterId: mapping.emitterId,
+      emitterId,
       ambiente,
       ref,
     })
@@ -169,7 +191,7 @@ export async function emitirNfseReal(params: EmitirServicoParams): Promise<Emiti
   if (final?.status !== 'autorizado') {
     const msg = describeFocusError(final)
     if (/j[aá] autorizad/i.test(msg)) {
-      const existente = await consultarComRetry(accessToken, mapping.emitterId, ambiente, ref)
+      const existente = await consultarComRetry(accessToken, emitterId, ambiente, ref)
       if (existente?.status === 'autorizado') return existente
     }
     throw new EmitirNfseError(msg)
