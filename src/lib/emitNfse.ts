@@ -149,9 +149,14 @@ export async function emitirNfseReal(params: EmitirServicoParams): Promise<Emiti
   // isso já gravou nota como emitida sem ter sido autorizada de verdade).
   // Consulta que falha (ex: limite de requisições da Focus) não derruba a
   // emissão: mantém o último status conhecido e tenta de novo.
+  // Achado em produção: ~28s (10s na função + 6×3s aqui) não bastava — a
+  // primeira tentativa quase sempre caía em "não confirmou a tempo". Agora
+  // espera até ~2 min, com intervalos crescentes pra não estourar o limite
+  // de requisições da Focus.
+  const POLL_DELAYS_MS = [3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000, 20000, 20000]
   let final: FunctionBody | null = body
-  for (let attempt = 0; attempt < 6 && final?.status === 'processando_autorizacao'; attempt++) {
-    await sleep(3000)
+  for (let attempt = 0; attempt < POLL_DELAYS_MS.length && final?.status === 'processando_autorizacao'; attempt++) {
+    await sleep(POLL_DELAYS_MS[attempt])
     const { resp: consultaResp, body: consultaBody } = await callEmitFunction(accessToken, {
       action: 'consultar',
       emitterId: mapping.emitterId,
